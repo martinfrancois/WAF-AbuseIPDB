@@ -47,8 +47,11 @@ def event(**overrides):
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None, json_error=None, http_error=None):
+    def __init__(
+        self, status_code=200, payload=None, json_error=None, http_error=None, headers=None
+    ):
         self.status_code = status_code
+        self.headers = headers or {}
         self.payload = payload if payload is not None else {}
         self.json_error = json_error
         self.http_error = http_error
@@ -61,6 +64,13 @@ class FakeResponse:
         if self.json_error:
             raise self.json_error
         return self.payload
+
+
+def rejection(detail="Invalid.", status=422, headers=None, **source):
+    error = {"detail": detail, "status": status}
+    if source:
+        error["source"] = source
+    return FakeResponse(status_code=status, payload={"errors": [error]}, headers=headers)
 
 
 def cloudflare_payload(events=None):
@@ -328,6 +338,26 @@ class AbuseIpDbTest(unittest.TestCase):
         self.assertEqual(params["timestamp"], "2026-07-30T10:00:00Z")
         self.assertIn("/wp-config.php", params["comment"])
 
+    def test_comment_is_cut_to_the_length_abuseipdb_accepts(self):
+        for query in ("a" * 5000, "\u00e4" * 5000, "\U0001f600" * 5000):
+            with self.subTest(query=query[0]):
+                comment = main.abuseipdb_params(event(clientRequestQuery=query))["comment"]
+
+                size = len(comment.encode())
+                self.assertLessEqual(size, 1024)
+                self.assertGreater(size, 1020)
+                self.assertTrue(comment.startswith("Unauthorized HTTP/2 GET /"))
+
+    def test_comment_within_the_limit_is_unchanged(self):
+        target = event(clientRequestQuery="?q=\u00e4")
+
+        self.assertEqual(main.abuseipdb_params(target)["comment"], main.get_comment(target))
+
+    def test_comment_is_always_valid_utf_8(self):
+        comment = main.abuseipdb_params(event(userAgent="bad \ud800 agent"))["comment"]
+
+        self.assertIn("(User Agent: bad ? agent)", comment)
+
     def test_report_bad_ip_success_logs_hashed_ip(self):
         calls = []
 
@@ -387,21 +417,61 @@ class AbuseIpDbTest(unittest.TestCase):
     def test_report_bad_ip_rejects_error_response_and_hashes_ip(self):
         output = io.StringIO()
 
-        with self.assertRaisesRegex(main.ApiError, "HTTP 429"):
+        with self.assertRaisesRegex(main.ReportRejectedError, "HTTP 429"):
             main.report_bad_ip(
                 event(),
                 config(),
-                post=lambda *args, **kwargs: FakeResponse(
-                    status_code=429,
-                    payload={"data": {"ipAddress": "203.0.113.9", "detail": "duplicate"}},
+                post=lambda *args, **kwargs: rejection(
+                    "You reported 203.0.113.9 already.", status=429
                 ),
                 output=output,
                 now=NOW,
             )
 
+        hashed_ip = main.hash_ip("203.0.113.9", pepper="pepper", now=NOW)
+        self.assertIn(f"not reported: {hashed_ip}", output.getvalue())
         self.assertIn("error: 429", output.getvalue())
-        self.assertIn("duplicate", output.getvalue())
+        self.assertIn("You reported [redacted] already.", output.getvalue())
         self.assertNotIn("203.0.113.9", output.getvalue())
+
+    def test_error_details_leave_out_addresses_request_data_and_secrets(self):
+        target = event(
+            clientRequestPath="/wp-config.php",
+            clientRequestQuery="?token=visitor",
+            userAgent="sqlmap/1.8",
+        )
+        comment = main.get_comment(target)
+        private = [
+            *("203.0.113.9", "192.0.2.10", "ip:198.51.100.200", "at:2001:db8::1"),
+            *("/wp-config.php", "?token=visitor", "sqlmap/1.8", "Example Network"),
+            *("abuse-key", "cloudflare-key", "user@example.com", comment),
+        ]
+        output = io.StringIO()
+
+        with self.assertRaises(main.ReportRejectedError):
+            main.report_bad_ip(
+                target,
+                config(),
+                post=lambda *args, **kwargs: rejection(
+                    "The comment must be valid: " + " | ".join(private).upper(),
+                    parameter="comment",
+                    value="a value AbuseIPDB repeats",
+                ),
+                output=output,
+                now=NOW,
+            )
+
+        log = output.getvalue()
+        self.assertIn("The comment must be valid: ".upper(), log.upper())
+        self.assertIn('"parameter": "comment"', log)
+        self.assertNotIn("a value AbuseIPDB repeats", log)
+        for value in private:
+            self.assertNotIn(value.upper(), log.upper())
+
+    def test_error_details_tolerate_an_undocumented_shape(self):
+        for payload in ({}, {"errors": "bad"}, {"errors": ["bad"]}):
+            with self.subTest(payload=payload):
+                self.assertEqual(main.describe_errors(payload, event(), config()), [])
 
     def test_report_bad_ip_rejects_error_response_with_invalid_json(self):
         output = io.StringIO()
@@ -454,8 +524,59 @@ class RunnerTest(unittest.TestCase):
             now=NOW,
         )
 
-        self.assertEqual(count, 2)
+        self.assertEqual(count, (2, 0))
         self.assertEqual(reported, ["203.0.113.9", "198.51.100.11"])
+
+    def test_process_events_continues_after_a_rejected_report(self):
+        duplicate = "You can only report the same address once in 15 minutes."
+        answers = {
+            "203.0.113.1": rejection(parameter="comment"),
+            "203.0.113.2": rejection(duplicate, status=429),
+            "203.0.113.3": FakeResponse(
+                status_code=422, json_error=json.JSONDecodeError("bad", "", 0)
+            ),
+            "203.0.113.4": FakeResponse(payload={"data": {"abuseConfidenceScore": 80}}),
+        }
+        attempted = []
+
+        def post(*args, **kwargs):
+            attempted.append(kwargs["params"]["ip"])
+            return answers[kwargs["params"]["ip"]]
+
+        count = main.process_events(
+            [event(clientIP=ip) for ip in ("203.0.113.1", *answers)],
+            config(),
+            post=post,
+            output=io.StringIO(),
+            now=NOW,
+        )
+
+        self.assertEqual(count, (1, 3))
+        self.assertEqual(attempted, list(answers))
+
+    def test_process_events_stops_when_no_report_can_succeed(self):
+        failures = {
+            "revoked key": rejection(status=401),
+            "suspended account": rejection(status=403),
+            "daily limit": rejection(status=429, headers={"Retry-After": "3600"}),
+            "server error": rejection(status=500),
+            "connection": httpx.ConnectError("offline"),
+        }
+        for name, failure in failures.items():
+            with self.subTest(name):
+                post = mock.Mock(side_effect=[failure])
+
+                with self.assertRaises(main.ApiError) as caught:
+                    main.process_events(
+                        [event(clientIP="203.0.113.1"), event(clientIP="203.0.113.2")],
+                        config(),
+                        post=post,
+                        output=io.StringIO(),
+                        now=NOW,
+                    )
+
+                self.assertNotIsInstance(caught.exception, main.ReportRejectedError)
+                self.assertEqual(post.call_count, 1)
 
     def test_run_fetches_events_and_reports_count(self):
         calls = []
@@ -477,6 +598,26 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn("Events from:  2026-07-30T09:45:00Z", output.getvalue())
         self.assertIn("Number of IPs reported to AbuseIPDB: 2", output.getvalue())
+        self.assertIn("==================== End ====================", output.getvalue())
+
+    def test_run_fails_after_reporting_the_other_events(self):
+        def post(*args, **kwargs):
+            if args:
+                return FakeResponse(
+                    payload=cloudflare_payload(
+                        [event(clientIP="203.0.113.9"), event(clientIP="203.0.113.10")]
+                    )
+                )
+            if kwargs["params"]["ip"] == "203.0.113.9":
+                return rejection(parameter="comment")
+            return FakeResponse(payload={"data": {"abuseConfidenceScore": 90}})
+
+        output = io.StringIO()
+        with self.assertRaisesRegex(main.ApiError, "rejected the reports for 1 IPs"):
+            main.run(config(), now=NOW, post=post, output=output)
+
+        self.assertIn("Number of IPs reported to AbuseIPDB: 1", output.getvalue())
+        self.assertIn("Number of IPs rejected by AbuseIPDB: 1", output.getvalue())
         self.assertIn("==================== End ====================", output.getvalue())
 
     def test_main_returns_failure_for_api_error(self):

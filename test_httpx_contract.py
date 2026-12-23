@@ -162,7 +162,12 @@ class AbuseIpdbHttpxContractTest(unittest.TestCase):
 
     def test_non_200_status_is_read_from_a_real_response(self):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(429, json={"errors": [{"detail": "slow down"}]})
+            # Lowercase, as HTTP/2 sends it: main.py relies on httpx ignoring the case.
+            return httpx.Response(
+                429,
+                headers={"retry-after": "3600"},
+                json={"errors": [{"detail": "slow down"}]},
+            )
 
         # status_code is read off a real httpx.Response, not a hand-rolled fake.
         with self.assertRaises(main.ApiError) as caught:
@@ -175,6 +180,7 @@ class AbuseIpdbHttpxContractTest(unittest.TestCase):
             )
 
         self.assertIn("HTTP 429", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, main.ReportRejectedError)
 
     def test_successful_report_decodes_a_real_json_body(self):
         output = io.StringIO()
