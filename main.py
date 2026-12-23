@@ -13,6 +13,19 @@ import httpx
 CLOUDFLARE_GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql/"
 ABUSEIPDB_REPORT_URL = "https://api.abuseipdb.com/api/v2/report"
 REPORT_LOOKBACK = timedelta(hours=2, minutes=30)
+# AbuseIPDB accepts at most 1024 and does not say whether it counts characters or bytes.
+# Counting bytes satisfies both.
+MAX_COMMENT_BYTES = 1024
+
+PRIVATE_EVENT_FIELDS = (
+    "clientASNDescription",
+    "clientIP",
+    "clientRequestHTTPHost",
+    "clientRequestPath",
+    "clientRequestQuery",
+    "rayName",
+    "userAgent",
+)
 
 CLOUDFLARE_QUERY = """
 query ListFirewallEvents(
@@ -147,6 +160,10 @@ class ConfigError(ValueError):
 
 class ApiError(RuntimeError):
     pass
+
+
+class ReportRejectedError(ApiError):
+    """AbuseIPDB refused one report. Reports for other addresses can still succeed."""
 
 
 @dataclass(frozen=True)
@@ -399,11 +416,16 @@ def abuseipdb_headers(config: Config) -> dict[str, str]:
     return {"Accept": "application/json", "Key": config.abuseipdb_api_key}
 
 
+def limit_comment(comment: str) -> str:
+    """Return valid UTF-8 text within the length AbuseIPDB accepts."""
+    return comment.encode("utf-8", "replace")[:MAX_COMMENT_BYTES].decode("utf-8", "ignore")
+
+
 def abuseipdb_params(event: dict[str, Any]) -> dict[str, str]:
     return {
         "ip": event["clientIP"],
         "categories": get_categories(event),
-        "comment": get_comment(event),
+        "comment": limit_comment(get_comment(event)),
         "timestamp": event["datetime"],
     }
 
@@ -416,6 +438,61 @@ def decode_response_json(response: httpx.Response, service: str) -> dict[str, An
     if not isinstance(decoded, dict):
         raise ApiError(f"{service} returned a non-object JSON response.")
     return decoded
+
+
+def is_single_report_rejection(response: httpx.Response) -> bool:
+    # AbuseIPDB also answers 429 when the same address was reported in the last 15 minutes.
+    # Only the 429 for the daily limit, which stops every report, carries Retry-After.
+    return response.status_code == 422 or (
+        response.status_code == 429 and "Retry-After" not in response.headers
+    )
+
+
+def redact(text: str, event: dict[str, Any], config: Config) -> str:
+    """Remove addresses, request data and credentials, because the run log is public."""
+    private_values = {
+        *(str(event.get(field) or "") for field in PRIVATE_EVENT_FIELDS),
+        limit_comment(get_comment(event)),
+        config.cloudflare_zone_id,
+        config.cloudflare_email,
+        config.cloudflare_api_key,
+        config.abuseipdb_api_key,
+        config.pepper,
+        *config.ignored_ip_addresses,
+    }
+    # Longest first, so a value inside a longer one cannot leave the rest behind. A single
+    # character such as the path "/" identifies nothing.
+    for value in sorted(private_values, key=len, reverse=True):
+        if len(value) > 1:
+            text = re.sub(re.escape(value), "[redacted]", text, flags=re.IGNORECASE)
+    # Any other IPv4 or IPv6 address.
+    return re.sub(
+        r"(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]*:[0-9a-f.]*:[0-9a-f:.]*",
+        "[redacted]",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def describe_errors(
+    decoded: dict[str, Any], event: dict[str, Any], config: Config
+) -> list[dict[str, Any]]:
+    """Keep the documented error fields except source.value, which repeats what was sent."""
+    errors = decoded.get("errors")
+    described = []
+    for error in errors if isinstance(errors, list) else []:
+        if not isinstance(error, dict):
+            continue
+        source = error.get("source")
+        parameter = source.get("parameter") if isinstance(source, dict) else None
+        described.append(
+            {
+                "detail": redact(str(error.get("detail")), event, config),
+                "parameter": redact(str(parameter), event, config),
+                "status": redact(str(error.get("status")), event, config),
+            }
+        )
+    return described
 
 
 def report_bad_ip(
@@ -454,26 +531,26 @@ def report_bad_ip(
         )
         return response_data
 
+    error_type = ReportRejectedError if is_single_report_rejection(response) else ApiError
+    print(f"not reported: {hashed_ip}", file=output)
     print(f"error: {response.status_code}", file=output)
     try:
-        response_data = decode_response_json(response, "AbuseIPDB").get("data", {})
+        decoded = decode_response_json(response, "AbuseIPDB")
     except ApiError as exc:
         print(f"error: {exc}", file=output)
-        raise
-    if "ipAddress" in response_data:
-        response_data["ipAddress"] = hash_ip(response_data["ipAddress"], config.pepper, now)
-    print(json.dumps(response_data, sort_keys=True, indent=4), file=output)
-    raise ApiError(f"AbuseIPDB report failed with HTTP {response.status_code}.")
+        raise error_type(str(exc)) from exc
+    print(json.dumps(describe_errors(decoded, event, config), indent=4), file=output)
+    raise error_type(f"AbuseIPDB report failed with HTTP {response.status_code}.")
 
 
 def should_report_event(
-    event: dict[str, Any], reported_ips: set[str], config: Config
+    event: dict[str, Any], attempted_ips: set[str], config: Config
 ) -> bool:
     client_ip = event.get("clientIP")
     return (
         bool(client_ip)
         and event.get("ruleId") not in EXCEPTED_RULE_IDS
-        and client_ip not in reported_ips
+        and client_ip not in attempted_ips
         and client_ip not in config.ignored_ip_addresses
     )
 
@@ -484,14 +561,20 @@ def process_events(
     post: Callable[..., httpx.Response] = httpx.post,
     output: TextIO = sys.stdout,
     now: datetime | None = None,
-) -> int:
-    reported_ips: set[str] = set()
+) -> tuple[int, int]:
+    """Return how many addresses were reported and how many AbuseIPDB rejected."""
+    # A rejected address gets no second attempt with another of its events. A scan can cause
+    # thousands of events, and trying each one could use up the daily limit.
+    attempted_ips: set[str] = set()
+    rejected_count = 0
     for event in events:
-        client_ip = event.get("clientIP")
-        if should_report_event(event, reported_ips, config):
-            report_bad_ip(event, config, post=post, output=output, now=now)
-            reported_ips.add(client_ip)
-    return len(reported_ips)
+        if should_report_event(event, attempted_ips, config):
+            attempted_ips.add(event["clientIP"])
+            try:
+                report_bad_ip(event, config, post=post, output=output, now=now)
+            except ReportRejectedError:
+                rejected_count += 1
+    return len(attempted_ips) - rejected_count, rejected_count
 
 
 def run(
@@ -508,9 +591,14 @@ def run(
     response_json = get_blocked_ip(config, range_from, range_until, post=post)
     events = extract_firewall_events(response_json)
     print(f"Number of firewall events fetched: {len(events)}", file=output)
-    reported_count = process_events(events, config, post=post, output=output, now=now)
+    reported_count, rejected_count = process_events(
+        events, config, post=post, output=output, now=now
+    )
     print(f"Number of IPs reported to AbuseIPDB: {reported_count}", file=output)
+    print(f"Number of IPs rejected by AbuseIPDB: {rejected_count}", file=output)
     print("==================== End ====================", file=output)
+    if rejected_count:
+        raise ApiError(f"AbuseIPDB rejected the reports for {rejected_count} IPs.")
     return reported_count
 
 
