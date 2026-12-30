@@ -24,9 +24,9 @@ The script defines a function `get_blocked_ip` that sends the payload to the Clo
 
 The script defines a function `get_comment` that takes a dictionary containing information about a potentially malicious IP address and returns a string that describes the IP address and associated details for reporting to AbuseIPDB.
 
-The script defines a function `hash_ip` that takes an ip address, concatenates it with the current date and hour (in 24h format) as a salt and the value assigned to the environment variable of `PEPPER`.
+The script defines a function `hash_ip` that takes an IP address, concatenates it with the current date and hour (in 24h format) as a salt and the value assigned to the environment variable of `PEPPER`.
 Then it hashes that with SHA3-256 and returns the hash in hexadecimal format as a string.
-This avoids having IP addresses in plaintext in the logs, while still allowing to trace the ip addresses for debugging purposes.
+This avoids having IP addresses in plaintext in the logs, while still allowing to trace the IP addresses for debugging purposes.
 
 The script defines a function `report_bad_ip` that takes a dictionary containing information about a potentially malicious IP address, selects AbuseIPDB categories from the Cloudflare event source, request path, query, method, and user agent, constructs a payload containing the IP address and associated details, and sends the payload to the AbuseIPDB API to report the IP address as potentially malicious. It cuts the comment to 1024 bytes to stay within AbuseIPDB's limit.
 
@@ -55,20 +55,20 @@ Instead, select "Use this template", then "Create new repository".
 # First, Enable and Configure GitHub Actions：
 
 If you don't configure these, you'll stare at errors for eternity wondering what you are doing wrong.
-After you create a new repository through "Use This Template", go into the repository settings, then go to "Secrets" and "Github Actions", then add the following as repository secrets with the following names and the corresponding values:
+After you create a new repository through "Use This Template", go into the repository settings, then go to "Secrets" and "GitHub Actions", then add the following as repository secrets with the following names and the corresponding values:
 
 - `CLOUDFLARE_ZONE_ID`: Cloudflare ZONE ID
 - `CLOUDFLARE_API_KEY`: Cloudflare API Key
 - `CLOUDFLARE_EMAIL`: Cloudflare Email
 - `ABUSEIPDB_API_KEY`: AbuseIPDB API Key
 - `PEPPER`: Pepper for hashing the IP address (optional)
-- `IGNORED_IP_ADDRESSES`: Comma delimited string containing ip addresses not to report (optional)
+- `IGNORED_IP_ADDRESSES`: Comma delimited string containing IP addresses not to report (optional)
 
   After this, modify the name of your `report.yml` workflow to make the repository name match YOUR repository name. 
 
-**PLEASE READ THIS:** Before you enable this for the first time and allow it to start reporting, REVIEW YOUR WAF SETTINGS. This worker will report your firewall events overall, so if you have a configuration that causes requests to generate logs for no reason, OR a specific security setting that issues Managed Challenges regardless of condition, then you'll equally start reporting random IP's for no reason. If you do this, your AbuseIPDB key will be revoked, and your account could be locked and/or terminated. 
+**PLEASE READ THIS:** Before you enable this for the first time and allow it to start reporting, REVIEW YOUR WAF SETTINGS. This worker will report your firewall events overall, so if you have a configuration that causes requests to generate logs for no reason, OR a specific security setting that issues Managed Challenges regardless of condition, then you'll equally start reporting random IPs for no reason. If you do this, your AbuseIPDB key will be revoked, and your account could be locked and/or terminated. 
 
-DO NOT TURN THIS ON IN IT'S DEFAULT EXISTANCE IF YOUR WAF CONFIG IS OBNOXIOUS
+DO NOT TURN THIS ON IN ITS DEFAULT EXISTENCE IF YOUR WAF CONFIG IS OBNOXIOUS
 YOU WILL RUIN IT FOR EVERYONE AND CAUSE GENERAL TECHNICAL MAYHEM.
 
 ## Related
