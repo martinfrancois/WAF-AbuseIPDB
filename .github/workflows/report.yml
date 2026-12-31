@@ -2,8 +2,6 @@ name: Report
 on:
   schedule:
     - cron: '15 * * * *'
-  watch:
-    types: [started]
   workflow_dispatch:
 jobs:
   build:
