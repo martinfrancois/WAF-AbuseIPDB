@@ -1,9 +1,10 @@
+import contextlib
 import hashlib
 import json
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TextIO
@@ -12,6 +13,7 @@ import httpx
 
 CLOUDFLARE_GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql/"
 ABUSEIPDB_REPORT_URL = "https://api.abuseipdb.com/api/v2/report"
+HTTP_TIMEOUT = httpx.Timeout(30.0)
 REPORT_LOOKBACK = timedelta(hours=2, minutes=30)
 # AbuseIPDB accepts at most 1024 and does not say whether it counts characters or bytes.
 # Counting bytes satisfies both.
@@ -259,18 +261,30 @@ def validate_cloudflare_response(response_json: Any) -> dict[str, Any]:
     return response_json
 
 
+@contextlib.contextmanager
+def _http_post(
+    post: Callable[..., httpx.Response] | None,
+) -> Iterator[Callable[..., httpx.Response]]:
+    if post is not None:
+        yield post
+        return
+    with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+        yield client.post
+
+
 def get_blocked_ip(
     config: Config,
     range_from: datetime,
     range_until: datetime,
-    post: Callable[..., httpx.Response] = httpx.post,
+    post: Callable[..., httpx.Response] | None = None,
 ) -> dict[str, Any]:
     try:
-        response = post(
-            CLOUDFLARE_GRAPHQL_URL,
-            headers=cloudflare_headers(config),
-            json=build_cloudflare_payload(config, range_from, range_until),
-        )
+        with _http_post(post) as send_post:
+            response = send_post(
+                CLOUDFLARE_GRAPHQL_URL,
+                headers=cloudflare_headers(config),
+                json=build_cloudflare_payload(config, range_from, range_until),
+            )
         response.raise_for_status()
         return validate_cloudflare_response(response.json())
     except httpx.HTTPError as exc:
@@ -498,16 +512,17 @@ def describe_errors(
 def report_bad_ip(
     event: dict[str, Any],
     config: Config,
-    post: Callable[..., httpx.Response] = httpx.post,
+    post: Callable[..., httpx.Response] | None = None,
     output: TextIO = sys.stdout,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     try:
-        response = post(
-            url=ABUSEIPDB_REPORT_URL,
-            headers=abuseipdb_headers(config),
-            params=abuseipdb_params(event),
-        )
+        with _http_post(post) as send_post:
+            response = send_post(
+                url=ABUSEIPDB_REPORT_URL,
+                headers=abuseipdb_headers(config),
+                params=abuseipdb_params(event),
+            )
     except httpx.RequestError as exc:
         raise ApiError(f"Failed to connect to AbuseIPDB API: {exc}") from exc
 
@@ -558,7 +573,7 @@ def should_report_event(
 def process_events(
     events: list[dict[str, Any]],
     config: Config,
-    post: Callable[..., httpx.Response] = httpx.post,
+    post: Callable[..., httpx.Response] | None = None,
     output: TextIO = sys.stdout,
     now: datetime | None = None,
 ) -> tuple[int, int]:
@@ -567,20 +582,23 @@ def process_events(
     # thousands of events, and trying each one could use up the daily limit.
     attempted_ips: set[str] = set()
     rejected_count = 0
-    for event in events:
-        if should_report_event(event, attempted_ips, config):
-            attempted_ips.add(event["clientIP"])
-            try:
-                report_bad_ip(event, config, post=post, output=output, now=now)
-            except ReportRejectedError:
-                rejected_count += 1
+    with _http_post(post) as send_post:
+        for event in events:
+            if should_report_event(event, attempted_ips, config):
+                attempted_ips.add(event["clientIP"])
+                try:
+                    report_bad_ip(
+                        event, config, post=send_post, output=output, now=now
+                    )
+                except ReportRejectedError:
+                    rejected_count += 1
     return len(attempted_ips) - rejected_count, rejected_count
 
 
 def run(
     config: Config,
     now: datetime | None = None,
-    post: Callable[..., httpx.Response] = httpx.post,
+    post: Callable[..., httpx.Response] | None = None,
     output: TextIO = sys.stdout,
 ) -> int:
     range_from, range_until = utc_time_window(now)
@@ -588,12 +606,15 @@ def run(
     print(f"Events from:  {cloudflare_datetime(range_from)}", file=output)
     print(f"Events until: {cloudflare_datetime(range_until)}", file=output)
 
-    response_json = get_blocked_ip(config, range_from, range_until, post=post)
-    events = extract_firewall_events(response_json)
-    print(f"Number of firewall events fetched: {len(events)}", file=output)
-    reported_count, rejected_count = process_events(
-        events, config, post=post, output=output, now=now
-    )
+    with _http_post(post) as send_post:
+        response_json = get_blocked_ip(
+            config, range_from, range_until, post=send_post
+        )
+        events = extract_firewall_events(response_json)
+        print(f"Number of firewall events fetched: {len(events)}", file=output)
+        reported_count, rejected_count = process_events(
+            events, config, post=send_post, output=output, now=now
+        )
     print(f"Number of IPs reported to AbuseIPDB: {reported_count}", file=output)
     print(f"Number of IPs rejected by AbuseIPDB: {rejected_count}", file=output)
     print("==================== End ====================", file=output)

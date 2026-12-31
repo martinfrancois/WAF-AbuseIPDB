@@ -620,6 +620,103 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("Number of IPs rejected by AbuseIPDB: 1", output.getvalue())
         self.assertIn("==================== End ====================", output.getvalue())
 
+    def test_run_reuses_single_httpx_client_with_http_timeout(self):
+        def fake_post(*args, **kwargs):
+            if args:
+                return FakeResponse(
+                    payload=cloudflare_payload(
+                        [event(clientIP="203.0.113.9"), event(clientIP="203.0.113.10")]
+                    )
+                )
+            return FakeResponse(payload={"data": {"abuseConfidenceScore": 90}})
+
+        fake_client = mock.MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.post.side_effect = fake_post
+
+        output = io.StringIO()
+        with mock.patch("main.httpx.Client", return_value=fake_client) as client_cls:
+            count = main.run(config(), now=NOW, output=output)
+
+        self.assertEqual(count, 2)
+        client_cls.assert_called_once_with(timeout=main.HTTP_TIMEOUT)
+        fake_client.__enter__.assert_called_once_with()
+        fake_client.__exit__.assert_called_once()
+        self.assertEqual(fake_client.post.call_count, 3)
+
+    def test_run_closes_httpx_client_when_request_fails(self):
+        fake_client = mock.MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.post.side_effect = httpx.TimeoutException("timed out")
+
+        with (
+            mock.patch("main.httpx.Client", return_value=fake_client) as client_cls,
+            self.assertRaisesRegex(main.ApiError, "Failed to connect to Cloudflare"),
+        ):
+            main.run(config(), now=NOW, output=io.StringIO())
+
+        client_cls.assert_called_once_with(timeout=main.HTTP_TIMEOUT)
+        fake_client.__exit__.assert_called_once()
+
+    def test_run_with_custom_post_does_not_open_httpx_client(self):
+        def post(*args, **kwargs):
+            if args:
+                return FakeResponse(payload=cloudflare_payload([event()]))
+            return FakeResponse(payload={"data": {"abuseConfidenceScore": 90}})
+
+        with mock.patch("main.httpx.Client") as client_cls:
+            count = main.run(config(), now=NOW, post=post, output=io.StringIO())
+
+        self.assertEqual(count, 1)
+        client_cls.assert_not_called()
+
+    def test_direct_helpers_open_httpx_client_with_timeout_when_post_is_omitted(self):
+        with self.subTest("get_blocked_ip"):
+            fake_client = mock.MagicMock()
+            fake_client.__enter__.return_value = fake_client
+            fake_client.post.return_value = FakeResponse(payload=cloudflare_payload([event()]))
+
+            with mock.patch("main.httpx.Client", return_value=fake_client) as client_cls:
+                result = main.get_blocked_ip(config(), *main.utc_time_window(NOW))
+
+            self.assertEqual(result, cloudflare_payload([event()]))
+            client_cls.assert_called_once_with(timeout=main.HTTP_TIMEOUT)
+            fake_client.__exit__.assert_called_once()
+
+        with self.subTest("report_bad_ip"):
+            fake_client = mock.MagicMock()
+            fake_client.__enter__.return_value = fake_client
+            fake_client.post.return_value = FakeResponse(
+                payload={"data": {"abuseConfidenceScore": 75}}
+            )
+
+            with mock.patch("main.httpx.Client", return_value=fake_client) as client_cls:
+                result = main.report_bad_ip(event(), config(), output=io.StringIO(), now=NOW)
+
+            self.assertEqual(result, {"abuseConfidenceScore": 75})
+            client_cls.assert_called_once_with(timeout=main.HTTP_TIMEOUT)
+            fake_client.__exit__.assert_called_once()
+
+        with self.subTest("process_events"):
+            fake_client = mock.MagicMock()
+            fake_client.__enter__.return_value = fake_client
+            fake_client.post.return_value = FakeResponse(
+                payload={"data": {"abuseConfidenceScore": 75}}
+            )
+
+            with mock.patch("main.httpx.Client", return_value=fake_client) as client_cls:
+                counts = main.process_events(
+                    [event(clientIP="203.0.113.9"), event(clientIP="198.51.100.11")],
+                    config(),
+                    output=io.StringIO(),
+                    now=NOW,
+                )
+
+            self.assertEqual(counts, (2, 0))
+            client_cls.assert_called_once_with(timeout=main.HTTP_TIMEOUT)
+            self.assertEqual(fake_client.post.call_count, 2)
+            fake_client.__exit__.assert_called_once()
+
     def test_main_returns_failure_for_api_error(self):
         stderr = io.StringIO()
         with (
