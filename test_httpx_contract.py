@@ -12,6 +12,7 @@ import io
 import json
 import unittest
 from datetime import UTC, datetime
+from unittest import mock
 
 import httpx
 
@@ -210,9 +211,61 @@ class HttpxSymbolContractTest(unittest.TestCase):
         self.assertTrue(issubclass(httpx.ConnectError, httpx.RequestError))
         self.assertTrue(issubclass(httpx.TimeoutException, httpx.RequestError))
 
-    def test_module_level_post_exists(self):
-        # main.py evaluates httpx.post as a default argument at import time.
-        self.assertTrue(callable(httpx.post))
+    def test_client_construction_timeout_and_post(self):
+        self.assertIsInstance(main.HTTP_TIMEOUT, httpx.Timeout)
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, str(request.url)))
+            return httpx.Response(200, json={"ok": True})
+
+        with httpx.Client(
+            timeout=main.HTTP_TIMEOUT,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            self.assertEqual(client.timeout, main.HTTP_TIMEOUT)
+            self.assertTrue(callable(client.post))
+            response = client.post(main.CLOUDFLARE_GRAPHQL_URL, json={"query": "{}"})
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(client.is_closed)
+
+        self.assertTrue(client.is_closed)
+        self.assertEqual(seen, [("POST", main.CLOUDFLARE_GRAPHQL_URL)])
+
+    def test_run_reuses_real_httpx_client_across_requests(self):
+        created_clients = []
+        seen_urls = []
+        real_client_cls = httpx.Client
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if str(request.url) == main.CLOUDFLARE_GRAPHQL_URL:
+                return httpx.Response(
+                    200,
+                    json=cloudflare_payload(
+                        [event(clientIP="203.0.113.9"), event(clientIP="198.51.100.11")]
+                    ),
+                )
+            return httpx.Response(200, json={"data": {"abuseConfidenceScore": 42}})
+
+        def make_client(*, timeout):
+            client = real_client_cls(
+                timeout=timeout,
+                transport=httpx.MockTransport(handler),
+            )
+            created_clients.append(client)
+            return client
+
+        with mock.patch("main.httpx.Client", side_effect=make_client):
+            reported = main.run(config(), now=NOW, output=io.StringIO())
+
+        self.assertEqual(reported, 2)
+        self.assertEqual(len(created_clients), 1)
+        self.assertEqual(created_clients[0].timeout, main.HTTP_TIMEOUT)
+        self.assertTrue(created_clients[0].is_closed)
+        self.assertEqual(len(seen_urls), 3)
+        self.assertEqual(seen_urls[0], main.CLOUDFLARE_GRAPHQL_URL)
+        self.assertTrue(all(url.startswith(main.ABUSEIPDB_REPORT_URL) for url in seen_urls[1:]))
 
 
 if __name__ == "__main__":
