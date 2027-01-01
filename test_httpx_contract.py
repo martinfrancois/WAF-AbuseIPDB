@@ -3,7 +3,7 @@
 The rest of the suite injects hand-rolled fakes for the `post` callable, so it
 passes even against an httpx that cannot make a request. These tests drive a real
 `httpx.Client` through `httpx.MockTransport`, which runs httpx's own URL building,
-query-parameter serialisation, header handling, JSON encoding, `raise_for_status`
+form-body serialisation, header handling, JSON encoding, `raise_for_status`
 and `.json()` decoding without touching the network. A breaking change in any of
 those surfaces fails here rather than in production.
 """
@@ -13,6 +13,7 @@ import json
 import unittest
 from datetime import UTC, datetime
 from unittest import mock
+from urllib.parse import parse_qsl
 
 import httpx
 
@@ -133,17 +134,18 @@ class CloudflareHttpxContractTest(unittest.TestCase):
 
 
 class AbuseIpdbHttpxContractTest(unittest.TestCase):
-    def test_query_parameters_are_serialised_by_real_httpx(self):
+    def test_report_is_sent_as_form_data_without_a_query_string(self):
         seen = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen["method"] = request.method
             seen["path"] = request.url.path
-            seen["params"] = dict(request.url.params)
+            seen["query"] = request.url.query
+            seen["body"] = request.content
             seen["headers"] = request.headers
             return httpx.Response(200, json={"data": {"abuseConfidenceScore": 42}})
 
-        target = event()
+        target = event(userAgent="Example + café & test")
         main.report_bad_ip(
             target,
             config(),
@@ -156,10 +158,12 @@ class AbuseIpdbHttpxContractTest(unittest.TestCase):
         self.assertEqual(seen["method"], "POST")
         self.assertEqual(seen["headers"]["key"], "abuse-key")
         self.assertEqual(seen["headers"]["accept"], "application/json")
-        # Real httpx URL-encoded the params dict; the comment contains characters
-        # that must survive encoding.
-        expected = main.abuseipdb_params(target)
-        self.assertEqual(seen["params"], expected)
+        self.assertEqual(seen["query"], b"")
+        self.assertEqual(seen["headers"]["content-type"], "application/x-www-form-urlencoded")
+        fields = parse_qsl(
+            seen["body"].decode("ascii"), keep_blank_values=True, strict_parsing=True
+        )
+        self.assertCountEqual(fields, main.abuseipdb_params(target).items())
 
     def test_non_200_status_is_read_from_a_real_response(self):
         def handler(request: httpx.Request) -> httpx.Response:
