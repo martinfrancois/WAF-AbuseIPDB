@@ -539,10 +539,11 @@ def report_bad_ip(
             response = send_post(
                 url=ABUSEIPDB_REPORT_URL,
                 headers=abuseipdb_headers(config),
-                params=abuseipdb_params(event),
+                data=abuseipdb_params(event),
             )
     except httpx.RequestError as exc:
-        raise ApiError(f"Failed to connect to AbuseIPDB API: {exc}") from exc
+        detail = redact(str(exc), event, config)
+        raise ApiError(f"Failed to connect to AbuseIPDB API: {detail}") from None
 
     hashed_ip = hash_ip(event["clientIP"], config.pepper, now)
     if response.status_code == 200:
