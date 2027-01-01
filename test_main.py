@@ -396,6 +396,19 @@ class AbuseIpDbTest(unittest.TestCase):
         with self.assertRaisesRegex(main.ApiError, "Failed to connect to AbuseIPDB"):
             main.report_bad_ip(event(), config(), post=post)
 
+    def test_report_bad_ip_redacts_request_error_details(self):
+        def post(*args, **kwargs):
+            raise httpx.RequestError("offline for 203.0.113.9 with abuse-key")
+
+        with self.assertRaises(main.ApiError) as caught:
+            main.report_bad_ip(event(), config(), post=post)
+
+        self.assertEqual(
+            str(caught.exception),
+            "Failed to connect to AbuseIPDB API: offline for [redacted] with [redacted]",
+        )
+        self.assertTrue(caught.exception.__suppress_context__)
+
     def test_report_bad_ip_rejects_success_with_invalid_json(self):
         with self.assertRaisesRegex(main.ApiError, "decode JSON response"):
             main.report_bad_ip(
@@ -560,7 +573,7 @@ class RunnerTest(unittest.TestCase):
         reported = []
 
         def post(*args, **kwargs):
-            reported.append(kwargs["params"]["ip"])
+            reported.append(kwargs["data"]["ip"])
             return FakeResponse(payload={"data": {"abuseConfidenceScore": 80}})
 
         count = main.process_events(
@@ -593,8 +606,8 @@ class RunnerTest(unittest.TestCase):
         attempted = []
 
         def post(*args, **kwargs):
-            attempted.append(kwargs["params"]["ip"])
-            return answers[kwargs["params"]["ip"]]
+            attempted.append(kwargs["data"]["ip"])
+            return answers[kwargs["data"]["ip"]]
 
         count = main.process_events(
             [event(clientIP=ip) for ip in ("203.0.113.1", *answers)],
@@ -661,7 +674,7 @@ class RunnerTest(unittest.TestCase):
                         [event(clientIP="203.0.113.9"), event(clientIP="203.0.113.10")]
                     )
                 )
-            if kwargs["params"]["ip"] == "203.0.113.9":
+            if kwargs["data"]["ip"] == "203.0.113.9":
                 return rejection(parameter="comment")
             return FakeResponse(payload={"data": {"abuseConfidenceScore": 90}})
 
