@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +19,10 @@ REPORT_LOOKBACK = timedelta(hours=2, minutes=30)
 # AbuseIPDB accepts at most 1024 and does not say whether it counts characters or bytes.
 # Counting bytes satisfies both.
 MAX_COMMENT_BYTES = 1024
+
+IPV4_PATTERN = r"(?:\d{1,3}\.){3}\d{1,3}"
+# Also matches clock times such as 10:00:00, so every match needs a check.
+IPV6_CANDIDATE_PATTERN = rf"[0-9a-f]*:[0-9a-f:]*:(?:{IPV4_PATTERN}|[0-9a-f]*)"
 
 PRIVATE_EVENT_FIELDS = (
     "clientASNDescription",
@@ -462,6 +467,23 @@ def is_single_report_rejection(response: httpx.Response) -> bool:
     )
 
 
+def _redact_ipv6(candidate: re.Match[str]) -> str:
+    # The rest of an address that contained a private value.
+    if candidate.string.endswith("[redacted]", 0, candidate.start()) or (
+        candidate.string.startswith("[redacted]", candidate.end())
+    ):
+        return "[redacted]"
+    groups = candidate[0].split(":")
+    # A label or punctuation can touch the address, as in "value:2001:db8::1:", so check every
+    # run of up to 8 groups.
+    for start in range(len(groups)):
+        for end in range(start + 3, start + 9):
+            with contextlib.suppress(ValueError):
+                ipaddress.IPv6Address(":".join(groups[start:end]))
+                return "[redacted]"
+    return candidate[0]
+
+
 def redact(text: str, event: dict[str, Any], config: Config) -> str:
     """Remove addresses, request data and credentials, because the run log is public."""
     private_values = {
@@ -479,13 +501,9 @@ def redact(text: str, event: dict[str, Any], config: Config) -> str:
     for value in sorted(private_values, key=len, reverse=True):
         if len(value) > 1:
             text = re.sub(re.escape(value), "[redacted]", text, flags=re.IGNORECASE)
-    # Any other IPv4 or IPv6 address.
-    return re.sub(
-        r"(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]*:[0-9a-f.]*:[0-9a-f:.]*",
-        "[redacted]",
-        text,
-        flags=re.IGNORECASE,
-    )
+    # Any other IPv4 or IPv6 address. IPv6 first, because it can end in an IPv4 address.
+    text = re.sub(IPV6_CANDIDATE_PATTERN, _redact_ipv6, text, flags=re.IGNORECASE)
+    return re.sub(IPV4_PATTERN, "[redacted]", text)
 
 
 def describe_errors(

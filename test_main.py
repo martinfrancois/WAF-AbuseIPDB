@@ -468,6 +468,59 @@ class AbuseIpDbTest(unittest.TestCase):
         for value in private:
             self.assertNotIn(value.upper(), log.upper())
 
+    def test_redact_removes_ipv6_addresses(self):
+        for text, expected in (
+            ("2001:db8::1", "[redacted]"),
+            ("::1", "[redacted]"),
+            ("2001:DB8::", "[redacted]"),
+            ("::2:3:4:5:6:7:8", "[redacted]"),
+            ("2001:db8:0:0:0:0:0:1", "[redacted]"),
+            ("::ffff:192.0.2.1", "[redacted]"),
+            ("Blocked 2001:db8::1.", "Blocked [redacted]."),
+            ("Blocked ::ffff:192.0.2.1.", "Blocked [redacted]."),
+            ("[2001:db8::1]:443", "[[redacted]]:443"),
+            ("2001:db8::1/64", "[redacted]/64"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(main.redact(text, event(), config()), expected)
+
+    def test_redact_removes_addresses_that_contain_a_private_value(self):
+        for ignored, text in (
+            ("::1", "2001:db8:85a3:8d3::1"),
+            ("2001:db8::1", "2001:db8::1:2:3"),
+            ("192.0.2.1", "2001:db8:85a3:8d3:0:0:192.0.2.1"),
+        ):
+            with self.subTest(text=text):
+                redacted = main.redact(text, event(), config(IGNORED_IP_ADDRESSES=ignored))
+                self.assertEqual(redacted.replace("[redacted]", ""), "")
+
+    def test_redact_removes_addresses_that_touch_a_label_or_port(self):
+        for text, address in (
+            ("at:2001:db8::1", "2001:db8::1"),
+            ("2001:db8::1: not allowed", "2001:db8::1"),
+            # The "e" of "value" is a hex digit, so it looks like a ninth group.
+            ("value:2001:db8:0:0:0:0:0:1", "2001:db8:0:0:0:0:0:1"),
+            ("2001:db8:0:0:0:0:0:1:443", "2001:db8:0:0:0:0:0:1"),
+            ("10:00:00:192.0.2.1", "192.0.2.1"),
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn(address, main.redact(text, event(), config()))
+
+    def test_redact_keeps_timestamps(self):
+        for text in (
+            "The timestamp 2026-07-30T10:00:00Z is too old.",
+            "2026-07-30T10:00:00.123+02:00",
+            "Retry after 12:34:56 UTC",
+            "Try again at 12:34:56.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(main.redact(text, event(), config()), text)
+
+        self.assertEqual(
+            main.redact("12:34:56 from 2001:db8::1 and 192.0.2.1", event(), config()),
+            "12:34:56 from [redacted] and [redacted]",
+        )
+
     def test_error_details_tolerate_an_undocumented_shape(self):
         for payload in ({}, {"errors": "bad"}, {"errors": ["bad"]}):
             with self.subTest(payload=payload):
